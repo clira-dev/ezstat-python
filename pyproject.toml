@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ezstat-client"
+version = "0.1.0"
+description = "Tiny client for EzStat (https://ezstat.dev): record counts and values, read stats. StatHat-compatible metrics."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "EzStat" }]
+keywords = ["ezstat", "metrics", "stathat", "statsd", "monitoring"]
+classifiers = ["Programming Language :: Python :: 3", "Topic :: System :: Monitoring", "Operating System :: OS Independent"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://ezstat.dev"
+Documentation = "https://ezstat.dev/docs"
+Source = "https://github.com/clira-dev/ezstat-python"
