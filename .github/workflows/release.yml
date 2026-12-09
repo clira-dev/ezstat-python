@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
-      name: release
+      name: pypi
       url: https://pypi.org/p/ezstat-client
     permissions:
       contents: read
