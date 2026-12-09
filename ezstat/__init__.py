@@ -113,7 +113,9 @@ class EzStat:
 
         try:
             req = urllib.request.Request(self._single_url(), data=data, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+            # Redirects are not followed: urllib would re-send a 301/302 as a GET to the new
+            # host, and the answer from that host is not EzStat's verdict. A 3xx is a failure.
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as response:
                 if not 200 <= response.status < 300:
                     return False
                 return not _refused(response.read(65536))
@@ -720,6 +722,16 @@ class _Batcher:
             _log.warning("ezstat: %s", _redact(message, self._client.api_key))
         finally:
             self._logging.active = False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follows a redirect: the 3xx answer is handed back (as an HTTPError) unchanged."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _refused(data: bytes) -> bool:

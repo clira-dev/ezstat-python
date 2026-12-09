@@ -114,3 +114,67 @@ class PostHardeningTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _RedirectSource(HTTPServer):
+    """Answers every request with a redirect (status in self.code) to self.location."""
+
+    def __init__(self, code, location):
+        self.code = code
+        self.location = location
+        self.seen = []
+        super().__init__(("127.0.0.1", 0), _RedirectHandler)
+
+
+class _RedirectHandler(BaseHTTPRequestHandler):
+    def _answer(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length).decode() if length else ""
+        self.server.seen.append({"method": self.command, "path": self.path, "body": body})
+        self.send_response(self.server.code)
+        self.send_header("Location", self.server.location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST = _answer
+
+    def log_message(self, *args):
+        pass
+
+
+class RedirectTest(unittest.TestCase):
+    """/ez answers 301, 302, 307 or 308 pointing at another local port. The key-bearing body
+    must never reach the redirect target, and the call must return failure."""
+
+    def setUp(self):
+        self._old_no_proxy = os.environ.get("NO_PROXY")
+        os.environ["NO_PROXY"] = "127.0.0.1"
+        os.environ.pop("no_proxy", None)
+
+    def tearDown(self):
+        if self._old_no_proxy is None:
+            os.environ.pop("NO_PROXY", None)
+        else:
+            os.environ["NO_PROXY"] = self._old_no_proxy
+
+    def _serve(self, server):
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        return server
+
+    def test_redirects_are_not_followed_and_are_failures(self):
+        for code in (301, 302, 307, 308):
+            with self.subTest(code=code):
+                target = self._serve(_Mock(200, '{"status":"ok"}'))
+                source = self._serve(_RedirectSource(
+                    code, "http://127.0.0.1:%d/ez" % target.server_address[1]))
+                client = ezstat.EzStat(KEY, timeout=3)
+                client.base_url = "http://127.0.0.1:%d/api/ez" % source.server_address[1]
+                result = client.count("signups")
+                self.assertEqual(len(source.seen), 1, "the point was sent to /ez once")
+                self.assertEqual(source.seen[0]["method"], "POST")
+                self.assertEqual(target.seen, [], "nothing was sent to the redirect target")
+                self.assertFalse(result, "a redirect is a failure")
+                self.assertEqual(client.stats()["failed"], 1)
+                self.assertEqual(client.stats()["sent"], 0)
