@@ -1,16 +1,26 @@
 name: release
 
+# Tag-triggered release with OIDC trusted publishing. No registry tokens are stored anywhere.
+# Push a tag like v0.2.1 that matches the package version and this workflow tests and publishes it.
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
+
+# Nothing by default; the job below asks for the two permissions it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   pypi:
-    name: Build and publish to PyPI
+    name: Test, build and publish to PyPI
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
-      name: pypi
+      name: release
       url: https://pypi.org/p/ezstat-client
     permissions:
       contents: read
@@ -18,16 +28,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Tag must point at a commit on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Check that the tag matches the package version
+      - name: Tag must match the package version
         run: |
           v=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           test "v$v" = "$GITHUB_REF_NAME"
       - name: Build the sdist and wheel
         run: |
-          python -m pip install --upgrade build
+          python -m pip install --upgrade build twine
           python -m build
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+          python -m twine check dist/*
+      - name: Smoke test the built wheel (the repo has no test suite yet)
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install dist/*.whl
+          "$RUNNER_TEMP/smoke/bin/python" -c 'import ezstat; print("import ok")'
+      - name: Publish to PyPI (OIDC trusted publishing, no token)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
