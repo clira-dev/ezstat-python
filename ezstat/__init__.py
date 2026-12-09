@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 import weakref
@@ -22,7 +23,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, Optional, Tuple, Union
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # Batching (opt-in). Failures are logged here; silent unless the application configures logging.
 _log = logging.getLogger("ezstat")
@@ -79,24 +80,47 @@ class EzStat:
         """A child must never inherit a lock its parent held."""
         self._counts_lock = threading.Lock()
 
-    def _send(self, stat: str, count: Optional[int] = None, value: Optional[Union[int, float]] = None) -> bool:
-        """Send stat to EzStat API. Returns True on success, False on error."""
+    def _single_url(self) -> str:
+        """The per-point endpoint. base_url is the batch endpoint (.../api/ez); a point goes
+        to .../ez, as in the JavaScript SDK. Any other base_url is used as given."""
 
-        params = {"ezkey": self.api_key, "stat": stat}
+        if self.base_url.endswith("/api/ez"):
+            return self.base_url[: -len("/api/ez")] + "/ez"
+        return self.base_url
+
+    def _send(self, stat: str, count: Optional[int] = None, value: Optional[Union[int, float]] = None) -> bool:
+        """Send one stat to the EzStat API. Returns True on success, False on error.
+
+        The request is a POST with the key and the point in the form-encoded body, never in the
+        URL (the StatHat-compatible /ez form that the JavaScript SDK uses). An HTTP 200 whose
+        JSON body has "status": "error" is a failure too: the server can refuse a point that way.
+        """
+
+        fields = {"ezkey": self.api_key, "stat": stat}
 
         if count is not None:
-            params["count"] = str(count)
+            fields["count"] = str(count)
 
         if value is not None:
-            params["value"] = str(value)
+            fields["value"] = str(value)
 
-        url = f"{self.base_url}?{urllib.parse.urlencode(params)}"
+        data = urllib.parse.urlencode(fields).encode("ascii")
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        }
 
         try:
-            req = urllib.request.Request(url, method="GET")
+            req = urllib.request.Request(self._single_url(), data=data, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                return response.status == 200
+                if not 200 <= response.status < 300:
+                    return False
+                return not _refused(response.read(65536))
 
+        except urllib.error.HTTPError as exc:  # a 4xx/5xx answer: the point did not land
+            exc.close()
+            return False
         except Exception:
             return False
 
@@ -696,6 +720,18 @@ class _Batcher:
             _log.warning("ezstat: %s", _redact(message, self._client.api_key))
         finally:
             self._logging.active = False
+
+
+def _refused(data: bytes) -> bool:
+    """True for a JSON answer that carries an error: {"status": "error", "msg": ...} (the
+    /ez shape, also sent with HTTP 200) or a non-empty {"error": ...} (the /api/v1 shape)."""
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    return parsed.get("status") == "error" or bool(parsed.get("error"))
 
 
 def _error_body(data: bytes) -> bool:
