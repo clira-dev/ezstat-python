@@ -23,7 +23,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, Optional, Tuple, Union
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 # Batching (opt-in). Failures are logged here; silent unless the application configures logging.
 _log = logging.getLogger("ezstat")
@@ -37,6 +37,10 @@ MAX_TRIES = 3
 CONNECT_RETRY_WAIT = 1.0
 MAX_RETRY_AFTER = 300.0
 KEEPALIVE_IDLE = 30.0
+# Single points (batching off) reuse connections. An idle one is closed after this, before a
+# server's own idle limit, so a connection the server has closed is rarely picked.
+POINT_IDLE = 15.0
+POINT_MAX_IDLE = 8
 # The background sender goes back to sleep for good when nothing has been queued for this
 # long: a client that is built per call must not leave a thread behind. The next point
 # starts it again.
@@ -53,10 +57,13 @@ class EzStat:
         client.count("page_views")  # Increment by 1
         client.value("load_time", 42.5)  # Record a value
     """
-    def __init__(self, api_key: str, timeout: int = 5, batch: bool = False):
+    def __init__(self, api_key: str, timeout: int = 5, batch: bool = False, keepalive: bool = True):
         self.api_key = api_key
         self.timeout = timeout
         self.base_url = "https://api.ezstat.dev/api/ez"
+        # keepalive=False sends every single point on a new connection, as 0.2.1 did.
+        self.keepalive = keepalive
+        self._pool = _PointPool()
         self._counts_lock = threading.Lock()
         self._counts = {"sent": 0, "failed": 0, "dropped": 0}
         # An https:// proxy cannot carry a batch, so such a client sends one point per request.
@@ -69,23 +76,29 @@ class EzStat:
         state = dict(self.__dict__)
         state.pop("_counts_lock", None)
         state.pop("_batcher", None)
+        state.pop("_pool", None)  # sockets do not cross a process or a pickle
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._counts_lock = threading.Lock()
         self._batcher = None  # type: Optional[_Batcher]
+        self._pool = _PointPool()
+        self.__dict__.setdefault("keepalive", True)
 
     def _after_fork_in_child(self) -> None:
-        """A child must never inherit a lock its parent held."""
+        """A child must never inherit a lock its parent held, nor its parent's connections."""
         self._counts_lock = threading.Lock()
+        self._pool = _PointPool()
 
     def _single_url(self) -> str:
         """The per-point endpoint. base_url is the batch endpoint (.../api/ez); a point goes
-        to .../ez, as in the JavaScript SDK. Any other base_url is used as given."""
+        to .../ez, as in the JavaScript SDK; a trailing slash is ignored for that match. Any
+        other base_url is used as given."""
 
-        if self.base_url.endswith("/api/ez"):
-            return self.base_url[: -len("/api/ez")] + "/ez"
+        trimmed = self.base_url.rstrip("/")
+        if trimmed.endswith("/api/ez"):
+            return trimmed[: -len("/api/ez")] + "/ez"
         return self.base_url
 
     def _send(self, stat: str, count: Optional[int] = None, value: Optional[Union[int, float]] = None) -> bool:
@@ -111,11 +124,24 @@ class EzStat:
             "User-Agent": USER_AGENT,
         }
 
+        timeout = _request_timeout(self.timeout)
+        if not self.keepalive:
+            return self._send_once(data, headers, timeout)
+        try:
+            return self._pool.send(self._single_url(), data, headers, timeout)
+        except _NoKeepAlive:  # a proxy this module cannot speak to: urllib's path
+            return self._send_once(data, headers, timeout)
+        except Exception:
+            return False
+
+    def _send_once(self, data: bytes, headers: Dict[str, str], timeout: Optional[float]) -> bool:
+        """keepalive=False: one request on a new connection (urllib, as 0.2.1)."""
         try:
             req = urllib.request.Request(self._single_url(), data=data, headers=headers, method="POST")
             # Redirects are not followed: urllib would re-send a 301/302 as a GET to the new
             # host, and the answer from that host is not EzStat's verdict. A 3xx is a failure.
-            with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as response:
+            # The opener is built per call, so the proxy variables of the moment are used.
+            with _no_redirect_opener().open(req, timeout=timeout) as response:
                 if not 200 <= response.status < 300:
                     return False
                 return not _refused(response.read(65536))
@@ -154,10 +180,14 @@ class EzStat:
 
     def close(self, timeout: Optional[float] = None) -> None:
         """With batching on: send what is still queued, for up to `timeout` seconds
-        (default: the client's timeout), then stop. Later points are refused."""
+        (default: the client's timeout), then stop. Later points are refused. It also closes the
+        idle connections kept for single points; the client opens a new one if used again."""
 
-        if self._batcher is not None:
-            self._batcher.close(timeout)
+        try:
+            if self._batcher is not None:
+                self._batcher.close(timeout)
+        finally:
+            self._pool.close()  # the idle connections of single points; the client still works
 
     def stats(self) -> Dict[str, int]:
         """Points sent, failed and dropped by this client so far."""
@@ -731,19 +761,179 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    # Built per call, not at import: proxy variables set after `import ezstat` are honoured.
+    return urllib.request.build_opener(_NoRedirect)
+
+
+def _request_timeout(value: Any) -> Optional[float]:
+    """The timeout of one request, normalised: None (no timeout) for 0, a negative number,
+    None or a non-number, as on the batch path."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
+class _NoKeepAlive(Exception):
+    """The single-point path cannot serve this URL or proxy: use urllib's one-shot path."""
+
+
+class _PointPool:
+    """The idle connections of one client's single-point sends (at most POINT_MAX_IDLE).
+
+    A send takes an idle connection or opens one, and puts it back after the answer was read to
+    its end. A connection the server closed while idle, or one idle for POINT_IDLE seconds, is
+    never used. A request that fails after it was written is NOT sent again on another
+    connection: the server may already have stored the point (a retry could count it twice), so
+    the call returns False and is counted failed."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle = []  # type: list
+
+    def close(self) -> None:
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for entry in idle:
+            _close_quietly(entry[0])
+
+    def _take(self, key: Tuple[str, str, int], timeout: Optional[float]):
+        now = time.monotonic()
+        while True:
+            with self._lock:
+                entry = self._idle.pop() if self._idle else None
+            if entry is None:
+                return None
+            conn, entry_key, used, absolute, proxy_headers = entry
+            if (entry_key != key or now - used > POINT_IDLE or conn.sock is None
+                    or _dropped(conn.sock)):
+                _close_quietly(conn)
+                continue
+            try:
+                conn.sock.settimeout(timeout)  # this request's limit, not the last one's
+            except OSError:
+                _close_quietly(conn)
+                continue
+            return conn, absolute, proxy_headers
+
+    def _give(self, conn, key, absolute, proxy_headers) -> None:
+        with self._lock:
+            if len(self._idle) < POINT_MAX_IDLE:
+                self._idle.append((conn, key, time.monotonic(), absolute, proxy_headers))
+                return
+        _close_quietly(conn)
+
+    def send(self, url: str, body: bytes, headers: Dict[str, str], timeout: Optional[float]) -> bool:
+        try:
+            parts = urllib.parse.urlsplit(url)
+            scheme = parts.scheme.lower()
+            host = parts.hostname
+            port = parts.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            return False
+        if scheme not in ("http", "https") or not host:
+            return False
+        key = (scheme, host, port)
+        target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+
+        taken = self._take(key, timeout)
+        if taken is None:
+            proxy = _proxy_for(scheme, host, port)
+            if proxy is None and _proxy_unsupported(scheme, host, port):
+                raise _NoKeepAlive()
+            try:
+                conn = _new_connection(scheme, host, port, proxy, timeout)
+            except _NoSsl:
+                return False
+            except (OSError, http.client.HTTPException):  # nothing of the request was sent
+                return False
+            absolute = proxy is not None and scheme == "http"
+            proxy_headers = dict(proxy[2]) if proxy is not None else {}
+        else:
+            conn, absolute, proxy_headers = taken
+        if absolute:
+            target = "%s://%s%s" % (scheme, parts.netloc.rpartition("@")[2], target)
+            headers = dict(headers)
+            headers.update(proxy_headers)  # the proxy needs its own credentials
+        try:
+            conn.request("POST", target, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read(65536)
+            reusable = not resp.will_close and resp.isclosed()
+            status = resp.status
+        except Exception:
+            _close_quietly(conn)  # lost or timed out after sending: never retried
+            return False
+        if reusable:
+            self._give(conn, key, absolute, proxy_headers)
+        else:
+            _close_quietly(conn)
+        # A 3xx is a failure too: http.client never follows a redirect.
+        if not 200 <= status < 300:
+            return False
+        return not _refused(data)
+
+
+def _close_quietly(conn: Any) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _proxy_unsupported(scheme: str, host: str, port: int) -> bool:
+    """True when the environment names a proxy for this URL that _proxy_for cannot use (an
+    https:// proxy): urllib's path handles that, not the kept-alive one."""
+    try:
+        if not urllib.request.getproxies().get(scheme):
+            return False
+        default_port = {"http": 80, "https": 443}[scheme]
+        return not urllib.request.proxy_bypass(host if port == default_port else "%s:%d" % (host, port))
+    except Exception:
+        return False
+
+
+def _new_connection(scheme: str, host: str, port: int, proxy: Any,
+                    timeout: Optional[float]) -> http.client.HTTPConnection:
+    if scheme == "https":
+        try:
+            import ssl  # imported here: `import ezstat` must work without it
+        except ImportError:
+            raise _NoSsl("the ssl module is not available") from None
+        context = ssl.create_default_context()
+        if proxy is not None:
+            conn = http.client.HTTPSConnection(proxy[0], proxy[1], timeout=timeout, context=context)
+            conn.set_tunnel(host, port, headers=proxy[2])
+        else:
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+    elif proxy is not None:
+        conn = http.client.HTTPConnection(proxy[0], proxy[1], timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.connect()
+    except BaseException:
+        _close_quietly(conn)
+        raise
+    return conn
 
 
 def _refused(data: bytes) -> bool:
     """True for a JSON answer that carries an error: {"status": "error", "msg": ...} (the
-    /ez shape, also sent with HTTP 200) or a non-empty {"error": ...} (the /api/v1 shape)."""
+    /ez shape, also sent with HTTP 200) or {"error": <non-empty string or true>} (the /api/v1
+    shape). The same rule in every SDK; other values of "error" (0, false, [], {}) are not one."""
     try:
         parsed = json.loads(data.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return False
     if not isinstance(parsed, dict):
         return False
-    return parsed.get("status") == "error" or bool(parsed.get("error"))
+    error = parsed.get("error")
+    return parsed.get("status") == "error" or error is True or (isinstance(error, str) and error != "")
 
 
 def _error_body(data: bytes) -> bool:

@@ -80,9 +80,31 @@ Good to know:
   per request instead of ignoring the proxy. A plain `http://` proxy is used for batches, and
   the credentials in its URL are sent to it.
 
+## Connections
+
+Without batching, each client keeps up to 8 idle connections to the API and reuses them, so a
+program that records many points does not pay for a new TCP and TLS connection each time. An
+idle connection is closed after 15 seconds, before a server's own idle limit, and a connection
+the server has closed is never picked. `client.close()` closes the idle ones; the client still
+works afterwards. Pass `keepalive=False` for a new connection per point.
+
+If a reused connection breaks after the request was written, the point may already be stored, so
+it is not sent again: the call returns `False` and is counted in `stats()["failed"]`.
+
+Proxies come from the environment (`http_proxy`, `https_proxy`, `NO_PROXY`) when the connection
+is opened, so variables set after `import ezstat` are honoured. A proxy set in code with
+`urllib.request.install_opener()` is not used. With an `https://` proxy the client uses urllib and
+a new connection per point.
+
+## Endpoint
+
+The default base URL is the batch endpoint `https://api.ezstat.dev/api/ez` (a trailing slash is
+ignored). Without batching a point is posted to `https://api.ezstat.dev/ez`. Any other base URL is
+used as given for both; one that only routes `/api/ez` needs a base URL that does not end in it.
+
 ## API
 
-### `EzStat(api_key, timeout=5, batch=False)`
+### `EzStat(api_key, timeout=5, batch=False, keepalive=True)`
 
 Create a new EzStat client.
 
@@ -91,6 +113,9 @@ Create a new EzStat client.
   request timeout. A timeout of 0 or less means no request timeout and a 5 second budget for
   `flush()` and `close()`.
 - `batch` (bool, optional): Send points in batches (see above). Defaults to `False`.
+- `keepalive` (bool, optional): Without batching, keep connections open and reuse them for the
+  next points (see "Connections"). Defaults to `True`; `False` opens a new connection for every
+  point, as 0.2.1 did.
 
 ### `client.count(stat, increment=1)`
 
