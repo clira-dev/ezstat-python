@@ -33,6 +33,8 @@ class _Server(ThreadingHTTPServer):
         with self.lock:
             self.connections += 1
             self.sockets.append(sock)
+            self.conn_ids = getattr(self, "conn_ids", {})
+            self.conn_ids[sock.fileno()] = self.connections
         return sock, addr
 
     def drop_idle_connections(self):
@@ -54,6 +56,8 @@ class _Handler(BaseHTTPRequestHandler):
         stat = urllib.parse.parse_qs(body).get("stat", [""])[0]
         with self.server.lock:
             self.server.seen.append(stat)
+            self.server.conn_of = getattr(self.server, "conn_of", [])
+            self.server.conn_of.append((stat, getattr(self.server, "conn_ids", {}).get(self.connection.fileno())))
             n = len(self.server.seen)
         if self.server.behaviour(self, n):
             return
@@ -267,3 +271,63 @@ class ShouldFixTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CopyThenForkTest(unittest.TestCase):
+    """M1 (CoS review of 0.2.2): a client made by copy, deepcopy or pickle.loads must be
+    fork-safe like one made with EzStat(...): after fork the child uses its own connection."""
+
+    def setUp(self):
+        self._old = os.environ.get("NO_PROXY")
+        os.environ["NO_PROXY"] = "127.0.0.1"
+
+    def tearDown(self):
+        if self._old is None:
+            os.environ.pop("NO_PROXY", None)
+        else:
+            os.environ["NO_PROXY"] = self._old
+
+    def _run(self, make_copy):
+        import copy  # noqa: F401  (used by the callers)
+        server = _Server()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        original = ezstat.EzStat(KEY, timeout=5)
+        original.base_url = "http://127.0.0.1:%d/api/ez" % server.server_address[1]
+        self.addCleanup(original.close)
+        clone = make_copy(original)
+        self.assertTrue(clone.count("clone_warm"))  # an idle connection is now in the copy's pool
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            ok = clone.count("child")
+            os.write(write_fd, b"1" if ok else b"0")
+            os._exit(0)
+        os.close(write_fd)
+        parent_ok = clone.count("parent")
+        child_ok = os.read(read_fd, 1) == b"1"
+        os.close(read_fd)
+        os.waitpid(pid, 0)
+        conns = dict(server.conn_of)
+        self.assertTrue(parent_ok, "the parent's point")
+        self.assertTrue(child_ok, "the child's point")
+        self.assertEqual(sorted(server.seen), ["child", "clone_warm", "parent"])
+        self.assertNotEqual(conns["parent"], conns["child"],
+                            "parent and child shared one connection: %r" % (server.conn_of,))
+        # The parent's copy still uses its own kept connection afterwards.
+        self.assertTrue(clone.count("parent_again"))
+        conns = dict(server.conn_of)
+        self.assertEqual(conns["parent_again"], conns["parent"])
+
+    def test_copy_then_fork(self):
+        import copy
+        self._run(copy.copy)
+
+    def test_deepcopy_then_fork(self):
+        import copy
+        self._run(copy.deepcopy)
+
+    def test_pickle_then_fork(self):
+        import pickle
+        self._run(lambda c: pickle.loads(pickle.dumps(c)))

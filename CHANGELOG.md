@@ -2,6 +2,10 @@
 
 ## 0.2.2 (unreleased)
 
+- Fix (review M1): a client made by `pickle.loads`, `copy.copy` or `copy.deepcopy` is fork-safe like
+  one made with `EzStat(...)`: it is registered for the fork hook, and the connection pool also
+  checks the process id and drops inherited idle connections (without closing them) when it changed.
+
 - Without batching, a client keeps and reuses its connections (up to 8 idle, closed after 15 s
   idle; http.client, with the proxy rules of urllib). `EzStat(..., keepalive=False)` opens a new
   connection per point as 0.2.1 did. `close()` also closes the idle connections.

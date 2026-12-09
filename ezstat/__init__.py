@@ -85,6 +85,9 @@ class EzStat:
         self._batcher = None  # type: Optional[_Batcher]
         self._pool = _PointPool()
         self.__dict__.setdefault("keepalive", True)
+        # A copy made by pickle.loads, copy or deepcopy must be reset after fork like any client.
+        _CLIENTS.add(self)
+        _register_fork_hook()
 
     def _after_fork_in_child(self) -> None:
         """A child must never inherit a lock its parent held, nor its parent's connections."""
@@ -794,8 +797,24 @@ class _PointPool:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._idle = []  # type: list
+        self._pid = os.getpid()
+        # Connections a forked child inherited from its parent: kept open (dropping the last
+        # reference would close the descriptor), never used and never closed from the child.
+        self._inherited = []  # type: list
+
+    def _forget_if_forked(self) -> None:
+        # Belt and braces for a fork the fork hook did not see (a copy, a C extension's fork,
+        # some multiprocessing start methods): the pool belongs to the process that made it.
+        # Called before the lock is taken: the inherited lock may have been held at fork time.
+        # Only the one thread that survives a fork runs here, so there is no race.
+        if os.getpid() != self._pid:
+            self._pid = os.getpid()
+            self._lock = threading.Lock()
+            self._inherited.extend(self._idle)
+            self._idle = []
 
     def close(self) -> None:
+        self._forget_if_forked()
         with self._lock:
             idle, self._idle = self._idle, []
         for entry in idle:
@@ -804,6 +823,7 @@ class _PointPool:
     def _take(self, key: Tuple[str, str, int], timeout: Optional[float]):
         now = time.monotonic()
         while True:
+            self._forget_if_forked()
             with self._lock:
                 entry = self._idle.pop() if self._idle else None
             if entry is None:
@@ -821,6 +841,7 @@ class _PointPool:
             return conn, absolute, proxy_headers
 
     def _give(self, conn, key, absolute, proxy_headers) -> None:
+        self._forget_if_forked()
         with self._lock:
             if len(self._idle) < POINT_MAX_IDLE:
                 self._idle.append((conn, key, time.monotonic(), absolute, proxy_headers))
