@@ -519,7 +519,7 @@ class Batching04Test(unittest.TestCase):
         self.assertEqual(len(self.stub.requests), 2)
         c.close()
 
-    def test_big_batch_429_lowers_cap_and_loses_nothing(self):
+    def test_big_batch_429_lowers_cap_and_delivers_all(self):
         self.stub.max_points = 100
         c = self.client(compress=False, flush_interval=30)
         self.assertEqual(c.batch_points_cap, 1000)
@@ -817,7 +817,7 @@ class Batching04Test(unittest.TestCase):
         st = c.stats()
         self.assertEqual(st["sent"], offered, st)
         self.assertEqual(st["failed"], 0)
-        self.assertEqual(len(self.stub.stored), offered, "stored = offered: 0 loss, 0 dups")
+        self.assertEqual(len(self.stub.stored), offered, "stored = offered: all points delivered, no duplicates")
         self.assertGreater(self.stub.dups(), 0, "the retries really re-sent stored points")
         sizes = [len(self.stub.items(i)) for i in range(len(self.stub.requests))]
         self.assertLessEqual(max(sizes), 1000)

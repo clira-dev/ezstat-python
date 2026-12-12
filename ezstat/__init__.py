@@ -23,7 +23,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, Optional, Tuple, Union
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 # Batching (on by default). Failures are logged here; silent unless the application configures logging.
 _log = logging.getLogger("ezstat")
@@ -1262,7 +1262,7 @@ class _PointPool:
             reusable = not resp.will_close and resp.isclosed()
             status = resp.status
         except Exception:
-            _close_quietly(conn)  # lost or timed out after sending: never retried
+            _close_quietly(conn)  # no answer or timed out after sending: never retried
             return False
         if reusable:
             self._give(conn, key, absolute, proxy_headers)

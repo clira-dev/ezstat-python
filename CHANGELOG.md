@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.2
+
+- Test wording cleanup.
+
+## 0.4.1
 
 - Retries: a 429 or 503 with a usable `Retry-After` honours it. Without one it is retried with
   the usual backoff and jitter (5 tries in all); if every try fails, the batch is not counted

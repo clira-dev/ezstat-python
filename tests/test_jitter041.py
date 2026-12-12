@@ -26,8 +26,8 @@ def sequence(*values):
 
 class FlushWaitTest(unittest.TestCase):
     def test_version_defaults_and_constants(self):
-        self.assertEqual(ezstat.__version__, "0.4.1")
-        self.assertEqual(ezstat.USER_AGENT, "ezstat-python/0.4.1")
+        self.assertEqual(ezstat.__version__, "0.4.2")
+        self.assertEqual(ezstat.USER_AGENT, "ezstat-python/0.4.2")
         self.assertEqual(ezstat.FLUSH_JITTER, 0.2)
         self.assertEqual(ezstat.MAX_FLUSH_JITTER, 0.5)
         self.assertEqual(ezstat.EzStat(KEY).flush_jitter, 0.2)

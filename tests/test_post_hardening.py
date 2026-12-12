@@ -109,7 +109,7 @@ class PostHardeningTest(unittest.TestCase):
         self.assertTrue(client.count("signups"))
 
     def test_version(self):
-        self.assertEqual(ezstat.__version__, "0.4.1")
+        self.assertEqual(ezstat.__version__, "0.4.2")
 
 
 if __name__ == "__main__":
