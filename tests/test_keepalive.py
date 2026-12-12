@@ -92,7 +92,7 @@ class KeepAliveTest(unittest.TestCase):
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close()))
         kwargs.setdefault("timeout", 3)
-        client = ezstat.EzStat(KEY, **kwargs)
+        client = ezstat.EzStat(KEY, **{"batch": False, **kwargs})
         client.base_url = "http://127.0.0.1:%d/api/ez" % server.server_address[1]
         self.addCleanup(client.close)
         return client, server
@@ -230,7 +230,7 @@ class KeepAliveTest(unittest.TestCase):
 
 class ShouldFixTest(unittest.TestCase):
     def test_single_url_ignores_a_trailing_slash_on_the_batch_base(self):
-        client = ezstat.EzStat(KEY)
+        client = ezstat.EzStat(KEY, batch=False)
         cases = {
             "https://api.ezstat.dev/api/ez": "https://api.ezstat.dev/ez",
             "https://api.ezstat.dev/api/ez/": "https://api.ezstat.dev/ez",
@@ -292,7 +292,7 @@ class CopyThenForkTest(unittest.TestCase):
         server = _Server()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close()))
-        original = ezstat.EzStat(KEY, timeout=5)
+        original = ezstat.EzStat(KEY, timeout=5, batch=False)
         original.base_url = "http://127.0.0.1:%d/api/ez" % server.server_address[1]
         self.addCleanup(original.close)
         clone = make_copy(original)

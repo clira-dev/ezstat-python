@@ -18,24 +18,51 @@ import urllib.error
 import urllib.request
 import urllib.parse
 import weakref
-from base64 import b64encode
+from base64 import b64encode, urlsafe_b64encode
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, Optional, Tuple, Union
 
-__version__ = "0.2.2"
+__version__ = "0.4.1"
 
-# Batching (opt-in). Failures are logged here; silent unless the application configures logging.
+# Batching (on by default). Failures are logged here; silent unless the application configures logging.
 _log = logging.getLogger("ezstat")
 _log.addHandler(logging.NullHandler())
 
-MAX_BATCH_POINTS = 100
-MAX_BATCH_BYTES = 7 * 1024
-FLUSH_INTERVAL = 1.0
+MAX_BATCH_POINTS = 1000
+# The server takes 1000 points or 1,000,000 bytes per request; a batch never carries more than
+# 1,000 points and stays far below the byte cap.
+MAX_BATCH_BYTES = 64 * 1024
+# A batch goes out when its oldest waiting point has waited this long (the default; a client
+# may ask for another interval, up to MAX_FLUSH_INTERVAL, or for fast mode).
+FLUSH_INTERVAL = 10.0
+# The longest interval a client may ask for; a longer one is clamped to this.
+MAX_FLUSH_INTERVAL = 30.0
+# fast=True: 1 s instead of the default, for alert-critical keys.
+FAST_FLUSH_INTERVAL = 1.0
+# A timed flush waits the interval in use times a factor drawn from [1 - j, 1 + j], j =
+# flush_jitter (default 0.2: 8 s to 12 s on the default interval, 0.8 s to 1.2 s in fast mode),
+# drawn again for every flush, so clients started together do not flush in lockstep. 0 turns it
+# off (the wait is exactly the interval); larger values are capped at MAX_FLUSH_JITTER. The
+# jittered wait is not clamped to MAX_FLUSH_INTERVAL: a 30 s interval may wait up to 36 s.
+FLUSH_JITTER = 0.2
+MAX_FLUSH_JITTER = 0.5
 MAX_BUFFER_POINTS = 10000
-MAX_TRIES = 3
-CONNECT_RETRY_WAIT = 1.0
+# Tries per batch, the first included. Retries back off exponentially with jitter.
+MAX_TRIES = 5
+BACKOFF_BASE = 0.5
+BACKOFF_MAX = 30.0
+CONNECT_RETRY_WAIT = 1.0  # kept for compatibility; retries use the backoff now
 MAX_RETRY_AFTER = 300.0
+# A batch of this many points or more is sent zstd-compressed (level 3); smaller ones never are.
+COMPRESS_MIN_POINTS = 10
+ZSTD_LEVEL = 3
+# A compressed body larger than this goes uncompressed (the server's compressed-body cap).
+MAX_COMPRESSED_BYTES = 256 * 1024
+# What one point's ikey adds to its JSON at most: ,"ikey":"<16 + up to 11 + 1 + up to 3>".
+_IKEY_ITEM_BYTES = 41
+# What the batch token adds to the body at most: ,"batch":"<32 hex>:<up to 16 digits>".
+_TOKEN_BYTES = 60
 KEEPALIVE_IDLE = 30.0
 # Single points (batching off) reuse connections. An idle one is closed after this, before a
 # server's own idle limit, so a connection the server has closed is rarely picked.
@@ -49,6 +76,33 @@ MAX_ABS_NUMBER = 1e15
 MAX_STAT_NAME_LENGTH = 128
 USER_AGENT = "ezstat-python/" + __version__
 
+
+def _flush_interval_seconds(value: Any) -> Optional[float]:
+    """The interval a `flush_interval` option names, or None when it names none: not a number,
+    zero or less. A longer interval than MAX_FLUSH_INTERVAL is clamped to it."""
+    if isinstance(value, bool):  # True/False is a flag, not an interval
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:  # a number too large for a float: far above the clamp
+        return MAX_FLUSH_INTERVAL
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(seconds) or seconds <= 0:
+        return None
+    return min(seconds, MAX_FLUSH_INTERVAL)
+
+
+def _resolve_flush_interval(value: Any, fast: Any = False) -> float:
+    """The scheduled wait before a batch with an old point goes out. An explicit interval wins
+    over fast mode; one that names no interval falls back to the default, fast mode included.
+    Without an interval: 1 s in fast mode, 10 s otherwise."""
+    if value is not None:
+        seconds = _flush_interval_seconds(value)
+        return FLUSH_INTERVAL if seconds is None else seconds
+    return FAST_FLUSH_INTERVAL if fast else FLUSH_INTERVAL
+
+
 class EzStat:
     """EzStat client for tracking stats.
 
@@ -57,10 +111,39 @@ class EzStat:
         client.count("page_views")  # Increment by 1
         client.value("load_time", 42.5)  # Record a value
     """
-    def __init__(self, api_key: str, timeout: int = 5, batch: bool = False, keepalive: bool = True):
+    def __init__(self, api_key: str, timeout: int = 5, batch: bool = True, keepalive: bool = True,
+                 batching: Optional[bool] = None, compress: bool = True, max_tries: int = MAX_TRIES,
+                 backoff_base: float = BACKOFF_BASE, on_drop: Optional[Any] = None,
+                 flush_interval: Optional[float] = None, fast: bool = False,
+                 flush_jitter: float = FLUSH_JITTER):
+        """batch (or batching): keep points in memory and send them together (default on);
+        False sends each point at once. compress: zstd for batches of 10 points or more.
+        max_tries: tries per batch, the first included. on_drop(n, total): called when the
+        buffer is full and its oldest point is dropped. flush_interval: seconds a point may
+        wait before its batch goes out (default 10; above 30 it is clamped to 30; zero,
+        negative or not a number means the default). fast: 1 s instead of 10 s; an explicit
+        flush_interval wins over it. flush_jitter (default 0.2): each timed flush waits the
+        interval in use times a factor drawn from [1 - flush_jitter, 1 + flush_jitter], again
+        for every flush; 0 turns it off, at most 0.5. The jittered wait is not clamped to 30 s."""
+        if batching is not None:
+            batch = batching
         self.api_key = api_key
         self.timeout = timeout
         self.base_url = "https://api.ezstat.dev/api/ez"
+        self.compress = bool(compress)
+        self.fast = bool(fast)
+        self.flush_interval = _resolve_flush_interval(flush_interval, self.fast)
+        try:
+            self.max_tries = max(1, min(int(max_tries), 20))
+        except (TypeError, ValueError):
+            self.max_tries = MAX_TRIES
+        try:
+            self.backoff_base = max(0.0, float(backoff_base))
+        except (TypeError, ValueError):
+            self.backoff_base = BACKOFF_BASE
+        self.on_drop = on_drop if callable(on_drop) else None
+        self.flush_jitter = flush_jitter_option(flush_jitter)
+        self._batch_points_cap = MAX_BATCH_POINTS
         # keepalive=False sends every single point on a new connection, as 0.2.1 did.
         self.keepalive = keepalive
         self._pool = _PointPool()
@@ -77,6 +160,7 @@ class EzStat:
         state.pop("_counts_lock", None)
         state.pop("_batcher", None)
         state.pop("_pool", None)  # sockets do not cross a process or a pickle
+        state.pop("on_drop", None)  # a callback may not pickle
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
@@ -85,9 +169,23 @@ class EzStat:
         self._batcher = None  # type: Optional[_Batcher]
         self._pool = _PointPool()
         self.__dict__.setdefault("keepalive", True)
+        self.__dict__.setdefault("compress", True)
+        self.__dict__.setdefault("max_tries", MAX_TRIES)
+        self.__dict__.setdefault("backoff_base", BACKOFF_BASE)
+        self.__dict__.setdefault("on_drop", None)
+        self.__dict__.setdefault("fast", False)
+        self.__dict__.setdefault("flush_interval", FLUSH_INTERVAL)
+        self.__dict__.setdefault("flush_jitter", FLUSH_JITTER)
+        self.__dict__.setdefault("_batch_points_cap", MAX_BATCH_POINTS)
         # A copy made by pickle.loads, copy or deepcopy must be reset after fork like any client.
         _CLIENTS.add(self)
         _register_fork_hook()
+
+    @property
+    def batch_points_cap(self) -> int:
+        """Most points the client puts in one batch: 1,000 at first, 100 for the rest of its
+        life once the server refused a bigger batch with 429 and a Retry-After. Read-only."""
+        return getattr(self, "_batch_points_cap", MAX_BATCH_POINTS)
 
     def _after_fork_in_child(self) -> None:
         """A child must never inherit a lock its parent held, nor its parent's connections."""
@@ -198,6 +296,13 @@ class EzStat:
         with self._counts_lock:
             return dict(self._counts)
 
+    @property
+    def dropped(self) -> int:
+        """Points dropped because the buffer was full (the oldest go first)."""
+
+        with self._counts_lock:
+            return self._counts["dropped"]
+
     def _tally(self, ok: bool) -> bool:
         self._add_count("sent" if ok else "failed", 1)
         return ok
@@ -282,7 +387,99 @@ def _retry_after_seconds(header: Optional[str]) -> Optional[float]:
     return min(max(seconds, 0.0), MAX_RETRY_AFTER)
 
 
-_ACCEPTED, _RETRY_AFTER, _CONNECT_FAIL, _FAILED = "accepted", "retry_after", "connect_fail", "failed"
+_ACCEPTED, _RETRY, _ENCODING, _FAILED = "accepted", "retry", "encoding", "failed"
+_BARE = "bare"  # 429/503 without a usable Retry-After: retried, then requeued, never failed
+_SPLIT = "split"  # 429 with Retry-After: the server refused the batch as a whole
+SPLIT_POINTS = 100  # the cap a client falls back to after such a 429
+NO_RETRY_TEXT = b"do not retry"
+NO_RETRY_SCAN = 64 * 1024
+# Kept for code that imported the 0.2 names.
+_RETRY_AFTER = _CONNECT_FAIL = _RETRY
+
+
+def backoff_seconds(tries: int, rand: Optional[Any] = None, base: float = BACKOFF_BASE) -> float:
+    """The wait before retry number `tries` (1 = the first retry): exponential, capped at
+    BACKOFF_MAX, with jitter (between half and all of the step)."""
+    cap = min(BACKOFF_MAX, base * (2 ** max(int(tries), 1)))
+    r = (rand if rand is not None else random.random)()
+    return cap / 2 + r * (cap / 2)
+
+
+def flush_jitter_option(value: Any) -> float:
+    """The flush_jitter option as used: a finite number clamped to 0..MAX_FLUSH_JITTER;
+    anything else (None, a bool, a string, NaN) is the default, FLUSH_JITTER."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return FLUSH_JITTER
+    v = float(value)
+    if not math.isfinite(v):
+        return FLUSH_JITTER
+    return min(MAX_FLUSH_JITTER, max(0.0, v))
+
+
+def flush_wait(interval: Optional[float] = None, jitter: Any = FLUSH_JITTER,
+               rand: Optional[Any] = None) -> float:
+    """The wait of one timed flush: `interval` (default FLUSH_INTERVAL) times a factor drawn
+    uniformly from [1 - jitter, 1 + jitter] with `rand` (a callable giving [0, 1), default
+    random.random). A jitter of 0 gives the interval itself. Size-triggered flushes never
+    wait for this."""
+    if interval is None:
+        interval = FLUSH_INTERVAL
+    j = flush_jitter_option(jitter)
+    if j == 0:
+        return interval
+    try:
+        r = float((rand if rand is not None else random.random)())
+    except (TypeError, ValueError):
+        r = 0.5
+    if not math.isfinite(r):
+        r = 0.5
+    r = min(1.0, max(0.0, r))
+    return interval * (1 + j * (2 * r - 1))
+
+
+def batch_ikey(prefix: str, seq: int, index: int) -> str:
+    """The ikey of point `index` of a batch: the sender's 16-character prefix, the batch
+    sequence in base 36, "-", the index. 1 to 32 characters of [A-Za-z0-9_-], as the server
+    requires. The same batch always carries the same ikeys."""
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    n = int(seq)
+    out = ""
+    while True:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+        if n == 0:
+            break
+    return "%s%s-%d" % (prefix, out, index)
+
+
+def _zstd_compressor() -> Optional[Any]:
+    """A function bytes -> zstd frame at level 3, or None when this Python has no zstd
+    (compression.zstd from 3.14, or the zstandard package)."""
+    try:
+        from compression import zstd as _z  # type: ignore
+
+        return lambda data: _z.compress(data, level=ZSTD_LEVEL)
+    except Exception:
+        pass
+    try:
+        import zstandard as _zs  # type: ignore
+
+        c = _zs.ZstdCompressor(level=ZSTD_LEVEL)
+        return c.compress
+    except Exception:
+        return None
+
+
+_ZSTD = None  # type: Optional[Any]
+_ZSTD_LOADED = False
+
+
+def _zstd() -> Optional[Any]:
+    global _ZSTD, _ZSTD_LOADED
+    if not _ZSTD_LOADED:
+        _ZSTD = _zstd_compressor()
+        _ZSTD_LOADED = True
+    return _ZSTD
 
 
 class _NoSsl(Exception):
@@ -293,6 +490,11 @@ class _NoSsl(Exception):
 
 
 _LIVE = weakref.WeakSet()  # type: weakref.WeakSet
+
+
+def _isize(item: bytes) -> int:
+    """A queued point's bytes in a batch: its JSON, its ikey and the closing brace."""
+    return len(item) + _IKEY_ITEM_BYTES + 1
 
 
 class _Batcher:
@@ -320,9 +522,23 @@ class _Batcher:
         self._conn_used = 0.0
         self._conn_proxy = False
         self._conn_proxy_headers = {}  # type: Dict[str, str]
-        self._taken = []  # type: list
+        self._taken = None  # type: Optional[Dict[str, Any]]
         self._prefix_cache = (None, b"")  # type: Tuple[Optional[str], bytes]
         self._rng = random.Random()
+        # The wait of the next timed flush, drawn when first needed after the last batch was
+        # taken (so again for every flush). Its source is per process: a forked child draws
+        # its own. Tests may replace _flush_random.
+        self._wait = None  # type: Optional[float]
+        self._flush_random = random.Random().random
+        # One sender identity per client (and per process: a forked child gets its own). The
+        # batch token is "<sender>:<seq>"; every point's ikey is derived from it, so a retried
+        # batch is the same batch to the server.
+        ident = os.urandom(16)
+        self._sender = ident.hex()
+        self._ikey_prefix = urlsafe_b64encode(ident[:12]).decode("ascii")  # 16 characters
+        self._batch_seq = 0
+        self._carry = None  # type: Optional[Dict[str, Any]]
+        self._compress = getattr(self._client, "compress", True)
         self._idle_exit = SENDER_IDLE_EXIT
         self._logging = threading.local()
 
@@ -339,8 +555,16 @@ class _Batcher:
         key = self._client.api_key
         key = key if isinstance(key, str) else str(key)
         if self._prefix_cache[0] != key:
-            self._prefix_cache = (key, b'{"ezkey":' + json.dumps(key).encode("ascii") + b',"data":[')
+            self._prefix_cache = (key, b'{"ezkey":' + json.dumps(key).encode("ascii"))
         return self._prefix_cache[1]
+
+    def _prefix_len(self) -> int:
+        """The bytes the body holds besides its points, at most."""
+        return len(self._prefix()) + _TOKEN_BYTES + 9
+
+    def _pending(self) -> int:
+        """Points not sent yet: the buffer and a batch waiting to go out again."""
+        return len(self._buf) + (self._carry["n"] if self._carry is not None else 0)
 
     def add(self, stat: Any, field: str, number: Any) -> bool:
         num = _number_json(number)
@@ -349,7 +573,11 @@ class _Batcher:
                                 "hyphen; at most 128 characters)")
         if num is None:
             return self._refuse("%s is not a finite number of magnitude 1e15 or less" % field)
-        item = ('{"stat":' + json.dumps(stat) + ',"' + field + '":' + num + "}").encode("ascii")
+        # The point carries the second it was recorded, so a retry stores the same (time, ikey)
+        # and the server's ikey dedupe drops the copy. The ikey and "}" are added when taken.
+        item = ('{"stat":' + json.dumps(stat) + ',"' + field + '":' + num
+                + ',"t":' + str(int(time.time()))).encode("ascii")
+        dropped_now = 0
         with self._cond:
             if os.getpid() != self._pid:
                 self._after_fork_in_child()
@@ -358,25 +586,37 @@ class _Batcher:
                 closed = True
             else:
                 closed = False
-                if len(self._prefix()) + len(item) + 2 > MAX_BATCH_BYTES:
+                if self._prefix_len() + _isize(item) + 2 > MAX_BATCH_BYTES:
                     too_large = True
                 else:
                     too_large = False
                     was_empty = not self._buf
-                    if len(self._buf) >= MAX_BUFFER_POINTS:
+                    if self._pending() >= MAX_BUFFER_POINTS and self._buf:
                         _, old = self._buf.popleft()
-                        self._buf_bytes -= len(old)
+                        self._buf_bytes -= _isize(old)
                         self._client._add_count("dropped", 1)
+                        dropped_now += 1
                     self._buf.append((time.monotonic(), item))
-                    self._buf_bytes += len(item)
+                    self._buf_bytes += _isize(item)
                     self._ensure_thread()
                     if was_empty or self._full_ready():
                         self._cond.notify_all()
+        if dropped_now:
+            self._on_drop(dropped_now)
         if closed:
             return self._refuse("client is closed")
         if too_large:
             return self._refuse("point is too large for one request")
         return True
+
+    def _on_drop(self, n: int) -> None:
+        cb = getattr(self._client, "on_drop", None)
+        if cb is None:
+            return
+        try:
+            cb(n, self._client.dropped)
+        except Exception:
+            pass  # a callback never breaks recording
 
     def _refuse(self, why: str) -> bool:
         self._client._add_count("failed", 1)
@@ -394,44 +634,75 @@ class _Batcher:
             self._thread = t
 
     def _full_ready(self) -> bool:
-        n = len(self._buf)
-        if n >= MAX_BATCH_POINTS:
+        if self._carry is not None:
             return True
-        return len(self._prefix()) + self._buf_bytes + max(n - 1, 0) + 2 > MAX_BATCH_BYTES
+        n = len(self._buf)
+        if n >= self._client.batch_points_cap:
+            return True
+        return self._prefix_len() + self._buf_bytes + max(n - 1, 0) + 2 > MAX_BATCH_BYTES
 
-    def _take_batch(self) -> Optional[Tuple[bytes, int]]:
-        """Remove the next batch from the front of the buffer. Caller holds self._lock."""
+    def _flush_wait(self) -> float:
+        """The wait of the next timed flush: the interval in use times the jitter factor, drawn
+        once per flush, the same until a batch is taken. Caller holds self._lock."""
+        if self._wait is None:
+            self._wait = flush_wait(self._interval(),
+                                    getattr(self._client, "flush_jitter", FLUSH_JITTER),
+                                    self._flush_random)
+        return self._wait
+
+    def _take_batch(self) -> Optional[Dict[str, Any]]:
+        """The next batch: a carried one first (it goes again byte for byte: same token, same
+        ikeys), else a new one from the front of the buffer. Caller holds self._lock."""
+        if self._carry is not None:
+            batch, self._carry = self._carry, None
+            self._taken = batch
+            return batch
         if not self._buf:
             return None
-        parts = [self._prefix()]
-        size = len(parts[0]) + 2
+        seq = self._batch_seq + 1
+        token = "%s:%d" % (self._sender, seq)
+        parts = [self._prefix(), b',"batch":"', token.encode("ascii"), b'","data":[']
+        size = self._prefix_len() + 2
         n = 0
-        self._taken = []
-        while self._buf and n < MAX_BATCH_POINTS:
+        cap = self._client.batch_points_cap
+        items = []
+        while self._buf and n < cap:
             item = self._buf[0][1]
-            extra = len(item) + (1 if n else 0)
+            extra = _isize(item) + (1 if n else 0)
             if n and size + extra > MAX_BATCH_BYTES:
                 break
-            entry = self._buf.popleft()
-            self._buf_bytes -= len(item)
-            self._taken.append(entry)
+            items.append(self._buf.popleft())
+            self._buf_bytes -= _isize(item)
             if n:
                 parts.append(b",")
             parts.append(item)
+            parts.append(b',"ikey":"' + batch_ikey(self._ikey_prefix, seq, n).encode("ascii") + b'"}')
             size += extra
             n += 1
         parts.append(b"]}")
-        return b"".join(parts), n
+        self._batch_seq = seq
+        self._wait = None  # the next timed flush draws its own wait
+        batch = {"body": b"".join(parts), "n": n, "token": token, "tries": 0, "zbody": None,
+                 "zdone": False, "items": items}
+        self._taken = batch
+        return batch
 
     def _restore(self) -> None:
-        """Put the batch taken last back at the front: nothing from it was sent.
-        Caller holds self._lock."""
-        for entry in reversed(self._taken):
-            self._buf.appendleft(entry)
-            self._buf_bytes += len(entry[1])
-        self._taken = []
+        """Keep the batch taken last whole, to be sent first: same bytes, same token, same
+        ikeys, and its tries so far. Caller holds self._lock."""
+        if self._taken is not None:
+            self._carry = self._taken
+        self._taken = None
 
     # -- the flusher -----------------------------------------------------------------------
+
+    def _interval(self) -> float:
+        """The interval a batch with an old point waits, read from the client each time (so a
+        client unpickled or copied from an older version is honoured). The jitter of the flush
+        timer is applied on top of it by _flush_wait()."""
+        client = self._client
+        return _resolve_flush_interval(getattr(client, "flush_interval", None),
+                                       getattr(client, "fast", False))
 
     def _run(self) -> None:
         while True:
@@ -442,10 +713,10 @@ class _Batcher:
                 while True:
                     if self._closing:
                         break
-                    if self._buf:
+                    if self._buf or self._carry is not None:
                         if self._full_ready():
                             break
-                        wait = self._buf[0][0] + FLUSH_INTERVAL - time.monotonic()
+                        wait = self._buf[0][0] + self._flush_wait() - time.monotonic()
                         if wait <= 0:
                             break
                         self._cond.wait(wait)
@@ -453,7 +724,7 @@ class _Batcher:
                         # Nothing queued: wait for the next point, and when none comes for
                         # _idle_exit seconds, let this thread end. add() starts a new one.
                         self._cond.wait(self._idle_exit)
-                        if not self._buf and not self._closing:
+                        if not self._buf and self._carry is None and not self._closing:
                             idle_exit = True
                             break
                 if idle_exit:
@@ -467,7 +738,9 @@ class _Batcher:
                 with self._lock:
                     batch = self._take_batch()
                 if batch is not None:
-                    self._deliver(*batch)
+                    if not self._deliver(batch):
+                        with self._lock:
+                            self._restore()
 
     def flush(self, timeout: Optional[float] = None) -> None:
         """Send every queued point, for at most `timeout` seconds (default: the client's
@@ -488,17 +761,21 @@ class _Batcher:
                 if os.getpid() != self._pid:
                     self._after_fork_in_child()
                     return
-                left = len(self._buf)
+                left = self._pending()
             while left > 0:
                 with self._lock:
                     batch = self._take_batch()
                 if batch is None:
                     return
-                left -= batch[1]
-                if not self._deliver(batch[0], batch[1], deadline):
+                delivered = self._deliver(batch, deadline)
+                if not batch.get("split"):
+                    left -= batch["n"]  # a split batch's points are queued again
+                if not delivered:
                     with self._lock:
-                        self._restore()  # the budget ran out before anything was sent
+                        self._restore()  # the budget ran out: the batch goes again, unchanged
                     return
+                if batch.get("requeued"):
+                    return  # the server is not taking points now; they wait in the buffer
         finally:
             send_lock.release()
 
@@ -549,9 +826,10 @@ class _Batcher:
                 # Still sending when the budget ended: what is queued behind it will not go
                 # out, so it is counted instead of vanishing with the process.
                 with self._lock:
-                    left = len(self._buf)
+                    left = self._pending()
                     self._buf.clear()
                     self._buf_bytes = 0
+                    self._carry = None
                 if left:
                     self._client._add_count("failed", left)
                     self._warn("%d points not sent: the client was closed before they could go"
@@ -572,13 +850,16 @@ class _Batcher:
                     break
                 if time.monotonic() >= self._deadline:
                     with self._lock:
-                        left = batch[1] + len(self._buf)
+                        left = batch["n"] + self._pending()
                         self._buf.clear()
                         self._buf_bytes = 0
+                        self._carry = None
                     self._client._add_count("failed", left)
                     self._warn("%d points not sent: the client was closed before they could go" % left)
                     break
-                self._deliver(*batch)
+                if not self._deliver(batch):
+                    with self._lock:
+                        self._restore()
             self._drop_conn()
 
     def _wait_until(self, when: float, deadline: Optional[float] = None) -> bool:
@@ -609,34 +890,108 @@ class _Batcher:
             left = 0.001
         return left if limit is None else min(limit, left)
 
-    def _deliver(self, body: bytes, n: int, deadline: Optional[float] = None) -> bool:
-        """Send one batch. False when a flush budget ran out before anything was sent, so the
-        caller can leave the batch queued; True when it was accepted or counted failed."""
-        tries = 0
+    def _deliver(self, batch: Dict[str, Any], deadline: Optional[float] = None) -> bool:
+        """Send one batch, retrying 502, 504, timeouts and network errors (and 429 and 503, with or without a Retry-After) with
+        exponential backoff and jitter (a Retry-After is honoured), at most max_tries tries in
+        all. Every try sends the same body (same token, same ikeys), so a batch that was partly
+        stored before an error is not stored twice. False when a flush budget ran out before
+        the next try, so the caller keeps the batch whole; True when it was accepted or counted
+        failed. A 429/503 without Retry-After that outlasts every try is put back in the buffer
+        (not failed) and the call returns True."""
+        n = batch["n"]
+        tries = batch.get("tries", 0)
+        max_tries = getattr(self._client, "max_tries", MAX_TRIES)
         while True:
             if not self._wait_until(self._not_before, deadline):
                 if deadline is not None and not self._closing:
-                    return False  # nothing was sent: the points stay queued
+                    batch["tries"] = tries
+                    return False  # kept whole; its tries so far still count
                 self._client._add_count("failed", n)
                 self._warn("batch of %d points not sent: the client was closed while it waited" % n)
                 return True
             tries += 1
-            outcome, detail, wait = self._post(body, self._attempt_timeout(deadline))
+            outcome, detail, wait = self._post(batch, self._attempt_timeout(deadline))
             if outcome == _ACCEPTED:
                 self._client._add_count("sent", n)
                 return True
-            if outcome in (_RETRY_AFTER, _CONNECT_FAIL):
+            if outcome == _SPLIT:
+                # Nothing was stored. The points go back to the front of the buffer and leave
+                # again as batches of at most SPLIT_POINTS; this is neither failed nor dropped.
                 self._not_before = time.monotonic() + wait + self._rng.random()
-                if tries < MAX_TRIES:
+                batch["split"] = True
+                self._requeue(batch)
+                return True
+            if outcome == _ENCODING:
+                # The server does not take zstd bodies: this batch and every later one go
+                # plain. The same JSON bytes go, so the token and ikeys are unchanged.
+                self._compress = False
+                tries -= 1
+                continue
+            if outcome in (_RETRY, _BARE):
+                if wait is not None:
+                    pause = wait + self._rng.random()
+                else:
+                    pause = backoff_seconds(tries, self._rng.random,
+                                            getattr(self._client, "backoff_base", BACKOFF_BASE))
+                self._not_before = time.monotonic() + pause
+                if tries < max_tries:
                     continue
+                if outcome == _BARE and batch.get("items"):
+                    # Nothing was stored and the server never said when: the points go back to
+                    # the front of the buffer (cap untouched) and wait for the pause set above.
+                    batch["split"] = True
+                    batch["requeued"] = True
+                    self._requeue(batch, lower_cap=False)
+                    self._warn("batch of %d points put back in the buffer: %s (%d tries)"
+                               % (n, detail, tries))
+                    return True
                 detail = "%s (%d tries)" % (detail, tries)
             self._client._add_count("failed", n)
             self._warn("batch of %d points not sent: %s" % (n, detail))
             return True
 
+    def _requeue(self, batch: Dict[str, Any], lower_cap: bool = True) -> None:
+        """Put a refused batch's points back at the front, in order, with their record-time t.
+        The buffer bound still applies: the oldest points are dropped and counted."""
+        dropped_now = 0
+        with self._lock:
+            self._taken = None
+            if lower_cap:
+                self._client._batch_points_cap = min(self._client.batch_points_cap, SPLIT_POINTS)
+            for entry in reversed(batch.get("items") or []):
+                self._buf.appendleft(entry)
+                self._buf_bytes += _isize(entry[1])
+            while self._pending() > MAX_BUFFER_POINTS and self._buf:
+                _, old = self._buf.popleft()
+                self._buf_bytes -= _isize(old)
+                self._client._add_count("dropped", 1)
+                dropped_now += 1
+            self._wait = None
+            self._cond.notify_all()
+        if dropped_now:
+            self._on_drop(dropped_now)
+
     # -- one request on the kept-alive connection --------------------------------------------
 
-    def _post(self, body: bytes, timeout: Optional[float] = None) -> Tuple[str, str, float]:
+    def _post(self, batch: Any, timeout: Optional[float] = None) -> Tuple[str, str, Optional[float]]:
+        if isinstance(batch, (bytes, bytearray)):  # a raw body (tests): one point, plain
+            batch = {"body": bytes(batch), "n": 1, "token": "", "tries": 0, "zbody": None, "zdone": True}
+        body = batch["body"]
+        compressed = False
+        if self._compress and batch["n"] >= COMPRESS_MIN_POINTS:
+            if not batch.get("zdone"):
+                batch["zdone"] = True
+                z = _zstd()
+                if z is not None:
+                    try:
+                        out = z(body)
+                        if len(out) <= MAX_COMPRESSED_BYTES:
+                            batch["zbody"] = out
+                    except Exception:
+                        batch["zbody"] = None
+            if batch.get("zbody"):
+                body = batch["zbody"]
+                compressed = True
         try:
             parts = urllib.parse.urlsplit(self._client.base_url)
             scheme = parts.scheme.lower()
@@ -656,7 +1011,7 @@ class _Batcher:
             # ssl.SSLError is an OSError, so this covers the TLS handshake too. Anything
             # else is a bug in this module and must not be retried as a connect failure.
             self._drop_conn()
-            return _CONNECT_FAIL, "could not connect (%s)" % type(exc).__name__, CONNECT_RETRY_WAIT
+            return _RETRY, "could not connect (%s)" % type(exc).__name__, None
         if absolute:
             target = "%s://%s%s" % (scheme, parts.netloc.rpartition("@")[2], target)
 
@@ -666,6 +1021,10 @@ class _Batcher:
             "X-EzStat-Strict": "1",
             "User-Agent": USER_AGENT,
         }
+        if batch.get("token"):
+            headers["X-Ez-Batch-Id"] = batch["token"]
+        if compressed:
+            headers["Content-Encoding"] = "zstd"
         if absolute:
             headers.update(self._conn_proxy_headers)  # the proxy needs its own credentials
         try:
@@ -681,17 +1040,33 @@ class _Batcher:
                 if _error_body(data):
                     return _FAILED, "HTTP %d with an error answer" % status, 0.0
                 return _ACCEPTED, "", 0.0
+            # A body that says "do not retry" is final, whatever the status.
+            if NO_RETRY_TEXT in data[:NO_RETRY_SCAN].lower():
+                return _FAILED, "HTTP %d (the server said not to retry)" % status, 0.0
+            # 415: the server knows no zstd. 400 to a compressed body: a server with decoding
+            # off read the zstd bytes as JSON. Either way the batch goes again uncompressed.
+            if compressed and status in (400, 415):
+                return _ENCODING, "HTTP %d" % status, None
+            if status in (502, 504):
+                return _RETRY, "HTTP %d" % status, _retry_after_seconds(resp.getheader("Retry-After"))
             if status in (429, 503):
+                # With Retry-After: honoured. Without: backoff, and after the last try the
+                # points go back into the buffer (see _deliver).
                 seconds = _retry_after_seconds(resp.getheader("Retry-After"))
-                if seconds is not None:
-                    return _RETRY_AFTER, "HTTP %d" % status, seconds
+                if seconds is None:
+                    return _BARE, "HTTP %d without Retry-After" % status, None
+                if status == 429 and batch["n"] > SPLIT_POINTS and batch.get("items"):
+                    return _SPLIT, "HTTP 429", seconds
+                return _RETRY, "HTTP %d" % status, seconds
             return _FAILED, "HTTP %d" % status, 0.0
         except socket.timeout:
+            # Sent, then no answer: tried again with the same token and ikeys, so the server
+            # drops whatever part of the batch it already stored.
             self._drop_conn()
-            return _FAILED, "timed out after sending; not retried, it may already be stored", 0.0
+            return _RETRY, "timed out after sending", None
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             self._drop_conn()
-            return _FAILED, "connection lost after sending; not retried, it may already be stored", 0.0
+            return _RETRY, "connection lost after sending", None
         except Exception as exc:
             self._drop_conn()
             return _FAILED, "request failed (%s); not retried" % type(exc).__name__, 0.0

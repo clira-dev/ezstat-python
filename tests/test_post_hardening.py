@@ -62,7 +62,7 @@ class PostHardeningTest(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close()))
-        client = ezstat.EzStat(KEY, timeout=3)
+        client = ezstat.EzStat(KEY, timeout=3, batch=False)
         client.base_url = "http://127.0.0.1:%d/api/ez" % server.server_address[1]
         return client, server
 
@@ -109,7 +109,7 @@ class PostHardeningTest(unittest.TestCase):
         self.assertTrue(client.count("signups"))
 
     def test_version(self):
-        self.assertEqual(ezstat.__version__, "0.2.2")
+        self.assertEqual(ezstat.__version__, "0.4.1")
 
 
 if __name__ == "__main__":
@@ -169,7 +169,7 @@ class RedirectTest(unittest.TestCase):
                 target = self._serve(_Mock(200, '{"status":"ok"}'))
                 source = self._serve(_RedirectSource(
                     code, "http://127.0.0.1:%d/ez" % target.server_address[1]))
-                client = ezstat.EzStat(KEY, timeout=3)
+                client = ezstat.EzStat(KEY, timeout=3, batch=False)
                 client.base_url = "http://127.0.0.1:%d/api/ez" % source.server_address[1]
                 result = client.count("signups")
                 self.assertEqual(len(source.seen), 1, "the point was sent to /ez once")
